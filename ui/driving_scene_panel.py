@@ -27,11 +27,11 @@ class DrivingScenePanel(QWidget):
         if dependencies not in sys.path:
             sys.path.append(dependencies)
         from ct_scene.review_app import ReviewWindow
-        self.review = ReviewWindow()
+        self.review = ReviewWindow(front_provider=parent.selected_scene_front)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.review)
 
     def select_front(self, front):
-        if front and self.review.process is None:
-            self.review.source.setText(str(front))
+        if self.review.process is None:
+            self.review.source.setText(str(front or ''))

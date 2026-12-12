@@ -38,6 +38,35 @@ from ui.widgets import ClickableLabel, HighlightSlider, SingleCameraPopup, Toast
 from ui.dialogs import QRShareDialog, HotkeyGuideDialog
 from ui.loader_worker import ClipLoaderWorker
 from ui.export_progress import ExportProgressDialog
+from ui.v13_export_worker import V13ExportWorker
+
+
+V13_QUALITY_PRESETS = {
+    "draft": {
+        "gs_steps": 2000,
+        "bev_resolution": 0.04,
+        "max_chunk_s": 12.0,
+        "overlap_s": 2.0,
+        "near_weighted_bev": True,
+        "road_enhance": True,
+    },
+    "standard": {
+        "gs_steps": 3000,
+        "bev_resolution": 0.03,
+        "max_chunk_s": 10.0,
+        "overlap_s": 2.0,
+        "near_weighted_bev": True,
+        "road_enhance": True,
+    },
+    "high": {
+        "gs_steps": 4000,
+        "bev_resolution": 0.025,
+        "max_chunk_s": 8.0,
+        "overlap_s": 1.5,
+        "near_weighted_bev": True,
+        "road_enhance": True,
+    },
+}
 
 
 class CTDashcamStudio(QMainWindow):
@@ -102,11 +131,16 @@ class CTDashcamStudio(QMainWindow):
         self.checker.start()
 
     def init_ui(self):
+        self.menuBar().setVisible(True)
         self.scene_menu = self.menuBar().addMenu('실험실 / Lab')
         self.scene_v2_action = self.scene_menu.addAction('주행 3D 재현 / 분석·재생·MP4')
         self.scene_v2_action.triggered.connect(self.open_scene_v2)
         self.scene_action = self.scene_menu.addAction('이전 주행 분석 / Scene Analysis')
         self.scene_action.triggered.connect(self.open_scene_analysis)
+        self.scene_menu.addSeparator()
+        self.v13_mode_action = self.scene_menu.addAction('v13 3D 추출 모드 (사용구간)  [Ctrl+Shift+5]')
+        self.v13_mode_action.setCheckable(True)
+        self.v13_mode_action.toggled.connect(self.on_v13_menu_toggled)
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
         root_layout = QHBoxLayout(main_widget)
@@ -264,22 +298,150 @@ class CTDashcamStudio(QMainWindow):
         self.combo_fps.currentIndexChanged.connect(self.update_estimated_size)
         exp_layout.addWidget(self.combo_fps, 2, 3)
 
+        est_row = QHBoxLayout()
+        est_row.setContentsMargins(0, 0, 0, 0)
+        est_row.setSpacing(4)
         self.lbl_est_size = QLabel(tr("lbl_est_size", size="0"))
         set_theme_style(self.lbl_est_size, "color:@ct-text-main; font-weight:400; font-size:@font-body;")
-        exp_layout.addWidget(self.lbl_est_size, 3, 0, 1, 4)
+        self.lbl_est_size.installEventFilter(self)
+        est_row.addWidget(self.lbl_est_size, 1)
+
+        self.btn_v13_hidden = QPushButton("v13")
+        self.btn_v13_hidden.setCheckable(True)
+        self.btn_v13_hidden.setChecked(False)
+        self.btn_v13_hidden.setFixedSize(36, 20)
+        self.btn_v13_hidden.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_v13_hidden.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_v13_hidden.setToolTip("최신 v13 3D 추출 토글 (Ctrl+Shift+5)")
+        set_theme_style(self.btn_v13_hidden, "background:transparent; color:@ct-control-border; border:none; font-size:10px; padding:0;")
+        self.btn_v13_hidden.toggled.connect(self.on_v13_hidden_button_toggled)
+        est_row.addWidget(self.btn_v13_hidden)
+        exp_layout.addLayout(est_row, 3, 0, 1, 4)
+
+        self.chk_v13_export = QCheckBox("v13 3D 추출 (사용구간)")
+        self.chk_v13_export.setChecked(False)
+        self.chk_v13_export.setVisible(False)
+        self.chk_v13_export.setToolTip("체크 후 내보내기를 누르면 현재 사용구간(I~O)에서 최신 v13(--gs-cleanup + 연석 정렬) 3D 영상을 추출합니다.")
+        self.chk_v13_export.stateChanged.connect(self.on_v13_export_mode_changed)
+        exp_layout.addWidget(self.chk_v13_export, 4, 0, 1, 4)
+
+        self.v13_options_box = QWidget()
+        self._v13_syncing_preset = False
+        self._v13_overlap_s = 2.0
+        v13_opt_layout = QGridLayout(self.v13_options_box)
+        v13_opt_layout.setContentsMargins(12, 2, 0, 2)
+        v13_opt_layout.setSpacing(4)
+
+        preset_tip = (
+            "노면 해상도·청크 길이·학습 스텝을 한 번에 설정합니다.\n"
+            "• 빠름: 빠른 확인용 (VRAM ~5.5GB)\n"
+            "• 표준(권장): 화질과 속도 균형 (VRAM ~6.0~6.5GB)\n"
+            "• 고품질: 차선·노면 최대 선명도 (VRAM ~6.5~7.2GB)"
+        )
+        steps_tip = (
+            "3DGS 배경 최적화 반복 횟수입니다.\n"
+            "• 3,000 스텝에서 대부분 수렴하며, 그 이상은 소요 시간 대비 화질 향상이 작습니다.\n"
+            "• 1,000~2,000은 빠른 미리보기용입니다."
+        )
+        bev_tip = (
+            "도로 바닥 초기화 해상도(m/px)입니다. 값이 작을수록 차선·노면 표지·연석이 또렷해집니다.\n"
+            "• 0.04: 기본 해상도\n"
+            "• 0.03: 면적 기준 약 1.8배 정밀 (권장)\n"
+            "• 0.025: 약 2.6배 정밀 (VRAM 사용량 소폭 증가)"
+        )
+        chunk_tip = (
+            "긴 영상을 나누어 학습하는 단위 시간입니다.\n"
+            "• 짧을수록(8초) 같은 3D 포인트가 짧은 구간에 집중되어 밀도가 높아지고 VRAM 피크가 낮아집니다.\n"
+            "• 대신 청크 수가 늘어 전체 처리 시간이 소폭 증가합니다."
+        )
+        near_bev_tip = (
+            "멀리서 흐리게 찍힌 노면보다 차량 바로 앞 고해상도 프레임에 가중치를 부여해 "
+            "차선 번짐을 줄입니다. (추가 시간·VRAM 부담 거의 없음)"
+        )
+        road_enhance_tip = (
+            "3DGS 배경 렌더링 직후(차량 합성 전) 노면 영역에만 약한 로컬 대비(CLAHE)와 "
+            "샤프닝을 적용해 차선을 또렷하게 보정합니다."
+        )
+
+        self.lbl_v13_preset = QLabel("품질 프리셋:")
+        self.lbl_v13_preset.setToolTip(preset_tip)
+        self.combo_v13_preset = QComboBox()
+        self.combo_v13_preset.addItem("빠름 (Draft)", "draft")
+        self.combo_v13_preset.addItem("표준 (Standard)", "standard")
+        self.combo_v13_preset.addItem("고품질 (High)", "high")
+        self.combo_v13_preset.addItem("사용자 지정 (Custom)", "custom")
+        self.combo_v13_preset.setCurrentIndex(1)
+        self.combo_v13_preset.setToolTip(preset_tip)
+        self.combo_v13_preset.currentIndexChanged.connect(self.on_v13_preset_changed)
+        v13_opt_layout.addWidget(self.lbl_v13_preset, 0, 0)
+        v13_opt_layout.addWidget(self.combo_v13_preset, 0, 1)
+
+        self.lbl_v13_steps = QLabel("학습 스텝:")
+        self.lbl_v13_steps.setToolTip(steps_tip)
+        self.combo_v13_steps = QComboBox()
+        self.combo_v13_steps.addItem("1,000 스텝", 1000)
+        self.combo_v13_steps.addItem("2,000 스텝", 2000)
+        self.combo_v13_steps.addItem("3,000 스텝 (기본)", 3000)
+        self.combo_v13_steps.addItem("4,000 스텝", 4000)
+        self.combo_v13_steps.addItem("5,000 스텝", 5000)
+        self.combo_v13_steps.setCurrentIndex(2)
+        self.combo_v13_steps.setToolTip(steps_tip)
+        self.combo_v13_steps.currentIndexChanged.connect(self.on_v13_detail_option_changed)
+        v13_opt_layout.addWidget(self.lbl_v13_steps, 1, 0)
+        v13_opt_layout.addWidget(self.combo_v13_steps, 1, 1)
+
+        self.lbl_v13_bev_res = QLabel("노면 해상도:")
+        self.lbl_v13_bev_res.setToolTip(bev_tip)
+        self.combo_v13_bev_res = QComboBox()
+        self.combo_v13_bev_res.addItem("0.04 m/px (일반)", 0.04)
+        self.combo_v13_bev_res.addItem("0.03 m/px (선명, 기본)", 0.03)
+        self.combo_v13_bev_res.addItem("0.025 m/px (초선명)", 0.025)
+        self.combo_v13_bev_res.setCurrentIndex(1)
+        self.combo_v13_bev_res.setToolTip(bev_tip)
+        self.combo_v13_bev_res.currentIndexChanged.connect(self.on_v13_detail_option_changed)
+        v13_opt_layout.addWidget(self.lbl_v13_bev_res, 2, 0)
+        v13_opt_layout.addWidget(self.combo_v13_bev_res, 2, 1)
+
+        self.lbl_v13_chunk_s = QLabel("청크 길이:")
+        self.lbl_v13_chunk_s.setToolTip(chunk_tip)
+        self.combo_v13_chunk_s = QComboBox()
+        self.combo_v13_chunk_s.addItem("12초 (빠름)", 12.0)
+        self.combo_v13_chunk_s.addItem("10초 (표준, 기본)", 10.0)
+        self.combo_v13_chunk_s.addItem("8초 (고밀도/저VRAM)", 8.0)
+        self.combo_v13_chunk_s.setCurrentIndex(1)
+        self.combo_v13_chunk_s.setToolTip(chunk_tip)
+        self.combo_v13_chunk_s.currentIndexChanged.connect(self.on_v13_detail_option_changed)
+        v13_opt_layout.addWidget(self.lbl_v13_chunk_s, 3, 0)
+        v13_opt_layout.addWidget(self.combo_v13_chunk_s, 3, 1)
+
+        self.chk_v13_near_bev = QCheckBox("근거리 노면 가중치")
+        self.chk_v13_near_bev.setChecked(True)
+        self.chk_v13_near_bev.setToolTip(near_bev_tip)
+        self.chk_v13_near_bev.stateChanged.connect(self.on_v13_detail_option_changed)
+        v13_opt_layout.addWidget(self.chk_v13_near_bev, 4, 0, 1, 2)
+
+        self.chk_v13_road_enhance = QCheckBox("차선/노면 선명화")
+        self.chk_v13_road_enhance.setChecked(True)
+        self.chk_v13_road_enhance.setToolTip(road_enhance_tip)
+        self.chk_v13_road_enhance.stateChanged.connect(self.on_v13_detail_option_changed)
+        v13_opt_layout.addWidget(self.chk_v13_road_enhance, 5, 0, 1, 2)
+
+        v13_opt_layout.setColumnStretch(1, 1)
+        self.v13_options_box.setVisible(False)
+        exp_layout.addWidget(self.v13_options_box, 5, 0, 1, 4)
 
         self.btn_export = QPushButton(tr("btn_export"))
         self.btn_export.setFixedHeight(34)
         set_theme_style(self.btn_export, "background-color:@ct-primary-bg; color:@ct-primary-text; font-weight:600; font-size:@font-body;")
         self.btn_export.clicked.connect(self.on_click_export_button)
-        exp_layout.addWidget(self.btn_export, 4, 0, 1, 4)
+        exp_layout.addWidget(self.btn_export, 6, 0, 1, 4)
 
 
         self.btn_qr_share = QPushButton(f"{tr('chk_qr_share')}")
         self.btn_qr_share.setFixedHeight(28)
         self.btn_qr_share.setEnabled(False)
         self.btn_qr_share.clicked.connect(self.on_click_qr_share)
-        exp_layout.addWidget(self.btn_qr_share, 5, 0, 1, 4)
+        exp_layout.addWidget(self.btn_qr_share, 7, 0, 1, 4)
 
         left_layout.addWidget(self.exp_group)
         splitter.addWidget(left_panel)
@@ -896,6 +1058,9 @@ class CTDashcamStudio(QMainWindow):
             if obj in (getattr(self, "slider_preview_speed", None), getattr(self, "lbl_spd_tag", None), getattr(self, "lbl_preview_speed_val", None)):
                 self.slider_preview_speed.setValue(2)
                 return True
+            if obj is getattr(self, "lbl_est_size", None):
+                self.toggle_hidden_v13_option()
+                return True
         return super().eventFilter(obj, event)
 
     def _handle_preview_double_click(self, pos):
@@ -992,6 +1157,11 @@ class CTDashcamStudio(QMainWindow):
         # F1 또는 ?: 단축키 안내 팝업 열기
         QShortcut(QKeySequence(Qt.Key.Key_F1), self, self.show_hotkey_guide)
         QShortcut(QKeySequence("?"), self, self.show_hotkey_guide)
+
+        # 숨겨진 최신 v13 3D 추출 모드 토글 (메인 윈도우 전역 WindowShortcut + Windows % 대응)
+        for seq in ("Ctrl+Shift+5", "Ctrl+Shift+%"):
+            sc_v13 = QShortcut(QKeySequence(seq), self, self.toggle_hidden_v13_option)
+            sc_v13.setContext(Qt.ShortcutContext.WindowShortcut)
 
     def show_hotkey_guide(self):
         """ 단축키 안내 다이얼로그 표시 """
@@ -1251,7 +1421,11 @@ class CTDashcamStudio(QMainWindow):
         if hasattr(self, 'lbl_export_fps'):
             self.lbl_export_fps.setText(tr("lbl_fps"))
         if not getattr(self, 'is_exporting', False):
-            self.btn_export.setText(tr("btn_export"))
+            self.btn_export.setText(
+                "v13 3D 추출 (사용구간)"
+                if getattr(self, 'chk_v13_export', None) and self.chk_v13_export.isChecked()
+                else tr("btn_export")
+            )
         self.btn_qr_share.setText(f"{tr('chk_qr_share')}")
 
         self.btn_layout_1to3.setText(f"{tr('layout_1to3')}")
@@ -3050,6 +3224,18 @@ class CTDashcamStudio(QMainWindow):
             self.btn_next_event.setEnabled(enabled)
         if hasattr(self, 'chk_auto_next'):
             self.chk_auto_next.setEnabled(enabled)
+        for attr in (
+            'chk_v13_export',
+            'combo_v13_preset',
+            'combo_v13_steps',
+            'combo_v13_bev_res',
+            'combo_v13_chunk_s',
+            'chk_v13_near_bev',
+            'chk_v13_road_enhance',
+            'btn_v13_hidden',
+        ):
+            if hasattr(self, attr):
+                getattr(self, attr).setEnabled(enabled)
         if hasattr(self, 'chks'):
             for k, chk in self.chks.items():
                 if k == "pillar_pip" and enabled:
@@ -3061,6 +3247,193 @@ class CTDashcamStudio(QMainWindow):
                 else:
                     chk.setEnabled(enabled)
 
+    def toggle_hidden_v13_option(self):
+        if not hasattr(self, "chk_v13_export"):
+            return
+        self.chk_v13_export.setVisible(True)
+        self.chk_v13_export.setChecked(not self.chk_v13_export.isChecked())
+
+    def on_v13_menu_toggled(self, checked):
+        if not hasattr(self, "chk_v13_export"):
+            return
+        if checked:
+            self.chk_v13_export.setVisible(True)
+        if self.chk_v13_export.isChecked() != checked:
+            self.chk_v13_export.setChecked(checked)
+
+    def on_v13_hidden_button_toggled(self, checked):
+        if not hasattr(self, "chk_v13_export"):
+            return
+        if self.chk_v13_export.isChecked() != bool(checked):
+            self.chk_v13_export.setChecked(bool(checked))
+
+    @staticmethod
+    def _set_v13_combo_by_data(combo: QComboBox, target):
+        for i in range(combo.count()):
+            data = combo.itemData(i)
+            if isinstance(target, float) and isinstance(data, (int, float)):
+                if abs(float(data) - target) < 1e-9:
+                    combo.setCurrentIndex(i)
+                    return
+            elif data == target:
+                combo.setCurrentIndex(i)
+                return
+
+    def on_v13_preset_changed(self, _index=None):
+        if getattr(self, "_v13_syncing_preset", False):
+            return
+        preset_key = self.combo_v13_preset.currentData()
+        preset = V13_QUALITY_PRESETS.get(preset_key)
+        if preset is None:
+            return
+        self._v13_syncing_preset = True
+        try:
+            self._set_v13_combo_by_data(self.combo_v13_steps, preset["gs_steps"])
+            self._set_v13_combo_by_data(self.combo_v13_bev_res, preset["bev_resolution"])
+            self._set_v13_combo_by_data(self.combo_v13_chunk_s, preset["max_chunk_s"])
+            self._v13_overlap_s = float(preset["overlap_s"])
+            self.chk_v13_near_bev.setChecked(bool(preset["near_weighted_bev"]))
+            self.chk_v13_road_enhance.setChecked(bool(preset["road_enhance"]))
+        finally:
+            self._v13_syncing_preset = False
+
+    def on_v13_detail_option_changed(self, *_args):
+        if getattr(self, "_v13_syncing_preset", False):
+            return
+        if not hasattr(self, "combo_v13_preset"):
+            return
+        self._v13_syncing_preset = True
+        try:
+            self._set_v13_combo_by_data(self.combo_v13_preset, "custom")
+        finally:
+            self._v13_syncing_preset = False
+
+    def on_v13_export_mode_changed(self, state):
+        checked = bool(self.chk_v13_export.isChecked())
+        if hasattr(self, "btn_v13_hidden"):
+            if self.btn_v13_hidden.isChecked() != checked:
+                self.btn_v13_hidden.blockSignals(True)
+                self.btn_v13_hidden.setChecked(checked)
+                self.btn_v13_hidden.blockSignals(False)
+            set_theme_style(
+                self.btn_v13_hidden,
+                "background-color:@ct-primary-bg; color:@ct-primary-text; border:none; border-radius:4px; font-weight:700; font-size:10px; padding:0;"
+                if checked else
+                "background:transparent; color:@ct-control-border; border:none; font-size:10px; padding:0;",
+            )
+        if hasattr(self, "v13_mode_action") and self.v13_mode_action.isChecked() != checked:
+            self.v13_mode_action.blockSignals(True)
+            self.v13_mode_action.setChecked(checked)
+            self.v13_mode_action.blockSignals(False)
+        if hasattr(self, "v13_options_box"):
+            self.v13_options_box.setVisible(checked)
+        if not getattr(self, "is_exporting", False):
+            self.btn_export.setText("v13 3D 추출 (사용구간)" if checked else tr("btn_export"))
+        if self.isVisible():
+            self.show_toast("최신 v13 3D 추출 모드 ON (현재 사용구간)" if checked else "일반 MP4 내보내기 모드")
+
+    def _start_v13_export_from_range(self, target_clips):
+        try:
+            if len(target_clips) != 1:
+                QMessageBox.warning(
+                    self,
+                    tr("warning_title"),
+                    "v13 3D 추출은 단일 클립 내부의 사용구간(I~O)에서 실행하세요.",
+                )
+                return
+
+            tc = target_clips[0]
+            cams = tc.get("cams", {})
+            if not {"front", "back", "left_repeater", "right_repeater"} <= set(cams.keys()):
+                QMessageBox.warning(
+                    self,
+                    tr("warning_title"),
+                    "v13 3D 추출에는 같은 시각의 4채널(전방/후방/좌우 리피터) 원본 파일이 모두 필요합니다.",
+                )
+                return
+
+            source_fps = float(self.fps or 36.0)
+            start_s = max(0.0, float(tc["start_f"]) / source_fps)
+            end_s = float(tc["end_f"] + 1) / source_fps
+            if end_s - start_s < 0.6:
+                QMessageBox.warning(
+                    self,
+                    tr("warning_title"),
+                    "v13 3D 추출을 위해 최소 1초 이상의 사용구간을 지정하세요.",
+                )
+                return
+
+            front_path = cams["front"]
+            stem = os.path.splitext(os.path.basename(front_path))[0].removesuffix("-front")
+            default_dir = get_app_dir()
+            default_path = os.path.join(default_dir, f"{stem}-v13-{start_s:.0f}s-{end_s:.0f}s.mp4")
+            out_path, _ = QFileDialog.getSaveFileName(self, "v13 3D 추출 저장", default_path, "MP4 (*.mp4)")
+            if not out_path:
+                return
+
+            out_abs = os.path.normcase(os.path.abspath(out_path))
+            if out_abs in {os.path.normcase(os.path.abspath(p)) for p in cams.values()}:
+                QMessageBox.warning(self, tr("warning_title"), "원본 카메라 파일과 다른 이름으로 저장하세요.")
+                return
+
+            if self.timer.isActive():
+                self.toggle_play()
+
+            gs_steps = 3000
+            if hasattr(self, "combo_v13_steps") and self.combo_v13_steps.currentData() is not None:
+                gs_steps = int(self.combo_v13_steps.currentData())
+            bev_resolution = 0.03
+            if hasattr(self, "combo_v13_bev_res") and self.combo_v13_bev_res.currentData() is not None:
+                bev_resolution = float(self.combo_v13_bev_res.currentData())
+            max_chunk_s = 10.0
+            if hasattr(self, "combo_v13_chunk_s") and self.combo_v13_chunk_s.currentData() is not None:
+                max_chunk_s = float(self.combo_v13_chunk_s.currentData())
+            overlap_s = float(getattr(self, "_v13_overlap_s", 2.0))
+            near_weighted_bev = (
+                bool(self.chk_v13_near_bev.isChecked())
+                if hasattr(self, "chk_v13_near_bev")
+                else True
+            )
+            road_enhance = (
+                bool(self.chk_v13_road_enhance.isChecked())
+                if hasattr(self, "chk_v13_road_enhance")
+                else True
+            )
+            self.worker = V13ExportWorker(
+                front_path,
+                start_s,
+                end_s,
+                out_path,
+                gs_steps=gs_steps,
+                bev_resolution=bev_resolution,
+                max_chunk_s=max_chunk_s,
+                overlap_s=overlap_s,
+                near_weighted_bev=near_weighted_bev,
+                road_enhance=road_enhance,
+            )
+            self.worker.progress.connect(self.on_export_progress)
+            self.worker.status_text.connect(self.on_v13_export_status)
+            self.worker.finished.connect(self.on_export_finished)
+            self.worker.error.connect(self.on_export_error)
+            self.worker.cancelled.connect(self.on_export_cancelled)
+            self.is_exporting = True
+            self.set_controls_enabled(False)
+            self.btn_export.setEnabled(False)
+            self._show_export_progress(show_elapsed=True)
+            if self.export_progress_dialog is not None:
+                self.export_progress_dialog.set_status_text(f"v13 3D 추출 ({start_s:.1f}..{end_s:.1f}s)")
+            self.worker.start()
+        except Exception as exc:
+            import traceback
+
+            tb = traceback.format_exc()
+            print(f"[v13_export] STARTUP ERROR:\n{tb}", file=sys.stderr, flush=True)
+            self.on_export_error(f"v13 3D 추출 시작 실패: {exc}\n\n{tb}")
+
+    def on_v13_export_status(self, message):
+        if self.export_progress_dialog is not None:
+            self.export_progress_dialog.set_status_text(str(message))
+
     def on_click_export_button(self):
         if not self.active_clip_list:
             QMessageBox.warning(self, tr("warning_title"), tr("warn_no_clip_selected"))
@@ -3071,15 +3444,19 @@ class CTDashcamStudio(QMainWindow):
                 self.export_progress_dialog.request_cancel()
             return
 
+        target_clips = self.build_target_clip_chain()
+        if not target_clips:
+            QMessageBox.warning(self, tr("warning_title"), tr("warn_no_valid_frames"))
+            return
+
+        if getattr(self, "chk_v13_export", None) and self.chk_v13_export.isChecked():
+            self._start_v13_export_from_range(target_clips)
+            return
+
         default_dir = get_app_dir()
         default_path = os.path.join(default_dir, "CT_output.mp4")
         out_path, _ = QFileDialog.getSaveFileName(self, tr("export_save_dialog"), default_path, "MP4 (*.mp4)")
         if not out_path:
-            return
-
-        target_clips = self.build_target_clip_chain()
-        if not target_clips:
-            QMessageBox.warning(self, tr("warning_title"), tr("warn_no_valid_frames"))
             return
 
         if self.timer.isActive():
@@ -3128,8 +3505,8 @@ class CTDashcamStudio(QMainWindow):
         except Exception as exc:
             self.on_export_error(str(exc))
 
-    def _show_export_progress(self):
-        self.export_progress_dialog = ExportProgressDialog(self)
+    def _show_export_progress(self, *, show_elapsed: bool = False):
+        self.export_progress_dialog = ExportProgressDialog(self, show_elapsed=show_elapsed)
         self.export_progress_dialog.cancel_requested.connect(self._cancel_export)
         blur = QGraphicsBlurEffect(self.centralWidget())
         blur.setBlurRadius(8)
@@ -3148,6 +3525,7 @@ class CTDashcamStudio(QMainWindow):
         dialog = self.export_progress_dialog
         self.export_progress_dialog = None
         if dialog is not None:
+            dialog.stop_elapsed_timer()
             dialog.finish()
             dialog.deleteLater()
         self.centralWidget().setGraphicsEffect(None)
@@ -3195,7 +3573,18 @@ class CTDashcamStudio(QMainWindow):
 
     def on_export_error(self, err_msg):
         self.cleanup_export_ui()
-        QMessageBox.critical(self, tr("export_fail_title"), err_msg)
+        print(f"[export_error]\n{err_msg}", file=sys.stderr, flush=True)
+        text = str(err_msg)
+        if len(text) > 1500:
+            summary = text[:600] + "\n...\n" + text[-800:]
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle(tr("export_fail_title"))
+            box.setText(summary)
+            box.setDetailedText(text)
+            box.exec()
+        else:
+            QMessageBox.critical(self, tr("export_fail_title"), text)
 
     def on_export_cancelled(self):
         self.cleanup_export_ui()
@@ -3206,7 +3595,11 @@ class CTDashcamStudio(QMainWindow):
         self.is_exporting = False
         self.set_controls_enabled(True)
         self.btn_export.setEnabled(True)
-        self.btn_export.setText(tr("btn_export"))
+        self.btn_export.setText(
+            "v13 3D 추출 (사용구간)"
+            if getattr(self, 'chk_v13_export', None) and self.chk_v13_export.isChecked()
+            else tr("btn_export")
+        )
         set_theme_style(self.btn_export, "background-color:@ct-primary-bg; color:@ct-primary-text; font-weight:600; font-size:@font-body;")
 
         if self.active_clip_list and self.total_frames > 0 and len(self.clip_frame_offsets) == len(self.active_clip_list) + 1:
@@ -3223,6 +3616,14 @@ class CTDashcamStudio(QMainWindow):
     def open_qr_share_dialog(self, video_path):
         dlg = QRShareDialog(video_path, self)
         dlg.exec()
+
+    def selected_scene_front(self):
+        if not self.active_clip_list:
+            return ''
+        index = getattr(self, 'current_active_clip_idx', 0)
+        if not isinstance(index, int) or not 0 <= index < len(self.active_clip_list):
+            index = 0
+        return self.active_clip_list[index]['cams'].get('front', '')
 
     def open_scene_v2(self):
         if self.is_exporting:
@@ -3243,13 +3644,7 @@ class CTDashcamStudio(QMainWindow):
             self.scene_tabs.addTab(editor, '영상 편집')
             self.scene_tabs.addTab(panel, '주행 3D 재현')
             self.setCentralWidget(self.scene_tabs)
-        if self.active_clip_list:
-            index = getattr(self, 'current_active_clip_idx', 0)
-            if not isinstance(index, int) or not 0 <= index < len(self.active_clip_list):
-                index = 0
-            front = self.active_clip_list[index]['cams'].get('front', '')
-            if front:
-                panel.select_front(front)
+        panel.select_front(self.selected_scene_front())
         self.scene_tabs.setCurrentWidget(panel)
 
     def open_scene_analysis(self):
