@@ -162,7 +162,11 @@ class V13ExportWorker(QThread):
             print(cmd_log, flush=True)
 
             env = os.environ.copy()
-            env["PYTHONPATH"] = str(root / "src")
+            # Use the version shipped with Studio even with a sibling virtualenv.
+            embedded = Path(__file__).resolve().parents[1] / "CT-scene-rebuild" / "src"
+            source = embedded if (embedded / "ct_scene/v13_live/export.py").is_file() else root / "src"
+            env["PYTHONPATH"] = str(source)
+            env["CT_SCENE_V13_RUNTIME_ROOT"] = str(root)
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONUTF8"] = "1"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
